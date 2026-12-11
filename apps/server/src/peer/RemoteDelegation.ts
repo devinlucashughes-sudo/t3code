@@ -123,6 +123,9 @@ export class RemoteDelegation extends Context.Service<
       input: {
         readonly reason?: string | undefined;
         readonly clientRequestId?: string | undefined;
+        readonly awaitPeer?: <A>(
+          stop: Effect.Effect<A>,
+        ) => Effect.Effect<A, OrchestratorMcpFailure>;
       },
     ) => Effect.Effect<OrchestratorMcpTaskCancelResult, OrchestratorMcpFailure>;
     /**
@@ -1060,7 +1063,7 @@ const make = Effect.gen(function* () {
           message: `Delegated task ${task.id} is not remote.`,
         });
       }
-      const { reason } = input;
+      const { reason, awaitPeer = <A>(stop: Effect.Effect<A>) => stop } = input;
       const there = followScope(scope.thread, remote);
       // A later cancel stops what started there since; a retry of this one, nothing new.
       const key = `cancel:${encodeURIComponent(scope.requestNamespace)}:${
@@ -1068,7 +1071,8 @@ const make = Effect.gen(function* () {
       }`;
       if (task.result !== null) {
         // Best effort: the result stands whether or not the stop gets there.
-        yield* stopThere(there, remote, key, reason).pipe(
+        const stopped = yield* awaitPeer(Effect.exit(stopThere(there, remote, key, reason)));
+        yield* stopped.pipe(
           Effect.andThen(
             complete(
               task.threadId,
@@ -1091,10 +1095,13 @@ const make = Effect.gen(function* () {
       }
       // A link that is gone or a machine that is down still cancels the task
       // here; its follower keeps trying to stop it there, across restarts.
-      const unstopped = yield* stopTaskThere(there, remote, key, reason).pipe(
-        Effect.as(undefined),
-        Effect.catch((error) => Effect.succeed(error.message)),
-      );
+      const peer = yield* awaitPeer(
+        stopTaskThere(there, remote, key, reason).pipe(
+          Effect.as(undefined),
+          Effect.catch((error) => Effect.succeed(error.message)),
+        ),
+      ).pipe(Effect.result);
+      const unstopped = peer._tag === "Failure" ? peer.failure.message : peer.success;
       const cancelled = reason === undefined ? "Cancelled." : `Cancelled: ${reason}`;
       yield* complete(
         task.threadId,
@@ -1117,6 +1124,7 @@ const make = Effect.gen(function* () {
             }),
         ),
       );
+      if (peer._tag === "Failure") return yield* peer.failure;
       return {
         taskId: task.id,
         status: "cancel_requested",
